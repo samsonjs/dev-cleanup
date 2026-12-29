@@ -40,9 +40,10 @@
 #       days: 5
 #
 # --install copies this script to ~/Library/Application Support/dev-cleanup,
-# so the agent doesn't depend on this checkout, and runs it with the Ruby that
-# ran the install. Re-run --install after updating the script or removing that
-# Ruby. Each run appends to ~/Library/Logs/dev-cleanup.log.
+# so the agent doesn't depend on this checkout. If rv is on your PATH the agent
+# asks it for any Ruby 4 on each run, otherwise it uses the Ruby that ran the
+# install. Re-run --install after updating the script, or after removing that
+# Ruby if you don't use rv. Each run appends to ~/Library/Logs/dev-cleanup.log.
 
 require "fileutils"
 require "json"
@@ -74,6 +75,7 @@ module DevCleanup
   INSTALL_DIR = File.join(Dir.home, "Library", "Application Support", "dev-cleanup")
   PLIST_PATH = File.join(Dir.home, "Library", "LaunchAgents", "#{LABEL}.plist")
   LOG_PATH = File.join(Dir.home, "Library", "Logs", "dev-cleanup.log")
+  RUBY_VERSION_FOR_RV = "4"
 
   Target = Data.define(:path, :days, :derived_data_days)
   Candidate = Data.define(:path, :days)
@@ -420,14 +422,24 @@ module DevCleanup
     puts "Installed #{LABEL}: runs hourly, logs to #{LOG_PATH}"
   end
 
-  def launchd_job(script:)
+  def find_rv(path = ENV.fetch("PATH", ""))
+    path.split(File::PATH_SEPARATOR).map { File.join(it, "rv") }.find do |candidate|
+      File.file?(candidate) && File.executable?(candidate)
+    end
+  end
+
+  def launchd_job(script:, rv: find_rv)
+    ruby = rv ? [rv, "run", "--ruby", RUBY_VERSION_FOR_RV, "ruby"] : [RbConfig.ruby]
     {
       "Label" => LABEL,
-      "ProgramArguments" => [RbConfig.ruby, script, "--delete"],
+      # launchd logs nothing when the program is missing. sh does.
+      "ProgramArguments" => ["/bin/sh", "-c", 'exec "$@"', LABEL, *ruby, script, "--delete"],
       "StartCalendarInterval" => {"Minute" => 0},
       "StandardOutPath" => LOG_PATH,
       "StandardErrorPath" => LOG_PATH,
-      "EnvironmentVariables" => {"PATH" => "/usr/bin:/bin:/usr/sbin:/sbin"},
+      "EnvironmentVariables" => {
+        "PATH" => "/usr/bin:/bin:/usr/sbin:/sbin", "RV_UPDATE_MODE" => "none",
+      },
       "ProcessType" => "Background",
       "LowPriorityIO" => true,
       "Nice" => 10,

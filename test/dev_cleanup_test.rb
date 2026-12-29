@@ -518,6 +518,50 @@ class DevCleanupTest < Minitest::Test
     job = DevCleanup.launchd_job(script: "/tmp/dev-cleanup.rb")
 
     assert_equal({"Minute" => 0}, job["StartCalendarInterval"])
-    assert_equal [RbConfig.ruby, "/tmp/dev-cleanup.rb", "--delete"], job["ProgramArguments"]
+  end
+
+  def test_the_launchd_job_asks_rv_for_a_ruby
+    job = DevCleanup.launchd_job(script: "/tmp/dev-cleanup.rb", rv: "/opt/homebrew/bin/rv")
+
+    assert_equal(
+      ["/opt/homebrew/bin/rv", "run", "--ruby", "4", "ruby", "/tmp/dev-cleanup.rb", "--delete"],
+      job["ProgramArguments"].last(7),
+    )
+    refute_includes job["ProgramArguments"], RbConfig.ruby
+  end
+
+  # rv tries to update itself by default, and logs an error when Homebrew installed it.
+  def test_the_launchd_job_stops_rv_updating_itself
+    job = DevCleanup.launchd_job(script: "/tmp/dev-cleanup.rb", rv: "/opt/homebrew/bin/rv")
+
+    assert_equal "none", job["EnvironmentVariables"]["RV_UPDATE_MODE"]
+  end
+
+  def test_the_launchd_job_uses_the_installing_ruby_without_rv
+    job = DevCleanup.launchd_job(script: "/tmp/dev-cleanup.rb", rv: nil)
+
+    assert_equal [RbConfig.ruby, "/tmp/dev-cleanup.rb", "--delete"], job["ProgramArguments"].last(3)
+  end
+
+  # launchd logs nothing when the program it's told to run is missing.
+  def test_the_launchd_job_reports_a_missing_program
+    job = DevCleanup.launchd_job(script: "/tmp/dev-cleanup.rb", rv: "/nowhere/rv")
+
+    output, status = Open3.capture2e(*job["ProgramArguments"])
+
+    refute_predicate status, :success?
+    assert_includes output, "/nowhere/rv"
+  end
+
+  def test_finds_rv_on_the_path
+    with_root do |root|
+      rv = File.join(root, "bin", "rv")
+      write(rv, "")
+      path = [File.join(root, "empty"), File.dirname(rv)].join(File::PATH_SEPARATOR)
+
+      assert_nil DevCleanup.find_rv(path)
+      File.chmod(0o755, rv)
+      assert_equal rv, DevCleanup.find_rv(path)
+    end
   end
 end

@@ -76,11 +76,17 @@ the UDID, ignoring case.
 ## The launchd agent
 
 `--install` copies the script to `~/Library/Application Support/dev-cleanup`,
-so the agent doesn't depend on your checkout. The agent runs it with the Ruby
-that ran the install. Re-run `--install` after pulling changes, or after
-removing that Ruby. It runs on the hour, and if the Mac is asleep then, the run
-happens when it wakes. Each run appends what it removed to
-`~/Library/Logs/dev-cleanup.log`.
+so the agent doesn't depend on your checkout. Re-run `--install` after pulling
+changes.
+
+If [rv](https://rv.dev) is on your `PATH` when you install, the agent asks it
+for any Ruby 4 on each run, and rv installs one if there isn't any. Without rv,
+the agent uses the Ruby that ran the install, so re-run `--install` after
+removing that Ruby.
+
+It runs on the hour, and if the Mac is asleep then, the run happens when it
+wakes. Each run appends what it removed to `~/Library/Logs/dev-cleanup.log`. If
+Ruby can't be started, the error goes there too.
 
 ## Tests
 
