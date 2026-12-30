@@ -1,12 +1,12 @@
 # dev-cleanup
 
 Frees the disk space that Xcode, FlowDeck and agent scratch folders pile up on
-a Mac and never give back: DerivedData and SwiftPM `.build` folders nobody
-has built into lately, old FlowDeck logs, Gradle and Homebrew caches,
-outdated device support files, and simulators that were made for one task
-and never booted again. When the disk still runs low, it removes the least
-recently built DerivedData until there's room again. It's one Ruby file
-with no gems, and it needs Ruby 3.4 or later.
+a Mac and never give back: DerivedData, SwiftPM `.build` folders and Gradle
+intermediates nobody has built into lately, old FlowDeck logs, Gradle and
+Homebrew caches, outdated device support files, and simulators that were made
+for one task and never booted again. When the disk still runs low, it removes
+the least recently built of those build folders until there's room again. It's
+one Ruby file with no gems, and it needs Ruby 3.4 or later.
 
 ```zsh
 ./dev-cleanup.rb             # dry run: list what would go and how big it is
@@ -34,17 +34,20 @@ Start with a dry run to see what it would delete.
   via `simctl delete unavailable`.
 - **Anything a running process is using is skipped.** That's anything a
   process mentions in its arguments or has as its working directory.
+- **Release builds stay.** A folder with an `.xcarchive` in it, up to 4 levels
+  down, is never removed. In a Gradle project only `build/intermediates` goes,
+  never `build/outputs`, where bundles, APKs and mapping files are.
 
 Folders that don't exist are skipped, so you don't need FlowDeck.
 
 ## When the disk runs low
 
 After all that, if less than `min_free_gb` (150 GB) is free, it keeps going
-through the DerivedData and `.build` folders it knows about, oldest build
-first, until enough is free. Anything built in the last `evict_after_hours`
-(6) stays, as does anything in use, however low the disk is. Shared caches
-such as `CompilationCache.noindex` are never touched. Set `min_free_gb: 0`
-to turn this off.
+through the build folders it knows about, oldest build first, until enough
+is free. Anything built in the last `evict_after_hours` (6) stays, as does
+anything in use, however low the disk is. Shared caches such as
+`CompilationCache.noindex` are never touched. Set `min_free_gb: 0` to turn
+this off.
 
 ## Configuration
 
@@ -67,11 +70,19 @@ directories:
     days: 5
 ```
 
-Build folders are DerivedData and SwiftPM `.build` folders (ones next to a
-`Package.swift`), found up to 3 levels down. An entry needs `days`,
-`derived_data_days` or both. An entry with the same path as a default
-replaces it. `keep_simulators` entries are matched against both the name and
-the UDID, ignoring case.
+Build folders are DerivedData, SwiftPM `.build` folders (ones next to a
+`Package.swift`) and the `build/intermediates` folders of Gradle projects,
+found up to 4 levels down. For Gradle it's the project that has to be within 4
+levels, and building any module keeps the whole project's intermediates. `.git`,
+`.jj` and `node_modules` aren't searched.
+
+An entry needs `days`, `derived_data_days` or both. An entry with the same path
+as a default replaces it. `keep_simulators` entries are matched against both the
+name and the UDID, ignoring case.
+
+macOS protects `~/Documents`, `~/Desktop` and `~/Downloads`. If you add a folder
+inside one of them, macOS asks whether the launchd agent can read it, and the
+run waits until you answer.
 
 ## The launchd agent
 

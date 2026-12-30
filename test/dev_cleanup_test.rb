@@ -169,6 +169,148 @@ class DevCleanupTest < Minitest::Test
     end
   end
 
+  def test_builds_four_levels_down_are_found
+    with_root do |root|
+      build = File.join(root, "2026-10-01", "review", "work", "DerivedData")
+      make_derived_data(build)
+      age(root, days: 5)
+
+      candidates = DevCleanup.candidates_for(
+        target(root, days: nil, derived_data_days: 3), now: NOW,
+      )
+
+      assert_equal [build], candidate_paths(candidates)
+    end
+  end
+
+  def test_version_control_and_node_modules_are_not_searched
+    with_root do |root|
+      [".git", ".jj", "node_modules"].each { make_derived_data(File.join(root, "app", it, "dd")) }
+      age(root, days: 5)
+
+      assert_empty DevCleanup.candidates_for(
+        target(root, days: nil, derived_data_days: 3), now: NOW,
+      )
+    end
+  end
+
+  def make_gradle_project(path, modules: ["app", "core/ui"])
+    write(File.join(path, "settings.gradle.kts"), "")
+    write(File.join(path, ".gradle", "8.14", "executionHistory", "executionHistory.lock"), "")
+    modules.map do |name|
+      build = File.join(path, name, "build")
+      write(File.join(build, "outputs", "bundle", "release", "app-release.aab"), "Repeater")
+      write(File.join(build, "outputs", "mapping", "release", "mapping.txt"), "a -> b")
+      write(File.join(build, "intermediates", "classes", "release", "Song.class"), "x" * MB)
+      File.join(build, "intermediates")
+    end
+  end
+
+  def test_only_the_intermediates_of_a_stale_gradle_project_go
+    with_root do |root|
+      project = File.join(root, "fugazi-android")
+      intermediates = make_gradle_project(project)
+      write(File.join(root, "notes", "build", "intermediates", "setlist.txt"), "Waiting Room")
+      age(root, days: 5)
+
+      candidates = DevCleanup.candidates_for(
+        target(root, days: nil, derived_data_days: 3), now: NOW,
+      )
+
+      assert_equal intermediates.sort, candidate_paths(candidates)
+    end
+  end
+
+  def test_a_recent_build_of_one_gradle_module_keeps_the_whole_project
+    with_root do |root|
+      project = File.join(root, "fugazi-android")
+      make_gradle_project(project)
+      age(root, days: 5)
+      File.utime(NOW, NOW, File.join(project, "app", "build", "intermediates", "classes"))
+
+      assert_empty DevCleanup.candidates_for(
+        target(root, days: nil, derived_data_days: 3), now: NOW,
+      )
+    end
+  end
+
+  # Gradle locks this at the start of a build, before it writes to any module.
+  def test_a_gradle_build_that_just_started_keeps_the_project
+    with_root do |root|
+      project = File.join(root, "fugazi-android")
+      make_gradle_project(project)
+      age(root, days: 5)
+      File.utime(
+        NOW, NOW, File.join(project, ".gradle", "8.14", "executionHistory", "executionHistory.lock"),
+      )
+      t = target(root, days: nil, derived_data_days: 3)
+
+      assert_empty DevCleanup.candidates_for(t, now: NOW)
+      assert_empty DevCleanup.evictable_builds([t], now: NOW, evict_after_hours: 6)
+    end
+  end
+
+  def test_a_gradle_worktree_inside_a_project_ages_separately
+    with_root do |root|
+      project = File.join(root, "fugazi-android")
+      worktree = File.join(project, ".claude", "worktrees", "ian")
+      make_gradle_project(project)
+      intermediates = make_gradle_project(worktree, modules: ["app"])
+      age(root, days: 5)
+      File.utime(NOW, NOW, File.join(project, "app", "build", "intermediates"))
+
+      candidates = DevCleanup.candidates_for(
+        target(root, days: nil, derived_data_days: 3), now: NOW,
+      )
+
+      assert_equal intermediates, candidate_paths(candidates)
+    end
+  end
+
+  def test_gradle_intermediates_are_evicted_but_outputs_stay
+    with_root do |root|
+      project = File.join(root, "scratch", "fugazi-android")
+      intermediates = make_gradle_project(project)
+      age(root, days: 1)
+
+      run_cleanup(root, delete: true, free_bytes: 0)
+
+      intermediates.each { refute File.exist?(it) }
+      assert File.exist?(File.join(project, "app/build/outputs/bundle/release/app-release.aab"))
+      assert File.exist?(File.join(project, "app/build/outputs/mapping/release/mapping.txt"))
+    end
+  end
+
+  def test_a_folder_holding_a_release_archive_stays_but_builds_inside_it_go
+    with_root do |root|
+      release = File.join(root, "release-6.9.3")
+      build = File.join(release, "dd")
+      make_derived_data(build)
+      write(File.join(release, "archives", "App.xcarchive", "Info.plist"), "<plist/>")
+      write(File.join(root, "Loose.xcarchive", "Info.plist"), "<plist/>")
+      age(root, days: 30)
+
+      candidates = DevCleanup.candidates_for(
+        target(root, days: 7, derived_data_days: 3), now: NOW,
+      )
+
+      assert_equal [build], candidate_paths(candidates)
+    end
+  end
+
+  def test_a_build_folder_holding_a_release_archive_is_never_removed
+    with_root do |root|
+      build = File.join(root, "release", "dd")
+      make_build(build, days: 30)
+      write(File.join(build, "App.xcarchive", "Info.plist"), "<plist/>")
+      age(root, days: 30)
+
+      run_cleanup(root, delete: true, free_bytes: 0)
+
+      assert File.exist?(File.join(build, "App.xcarchive", "Info.plist"))
+    end
+  end
+
   def test_in_use_matches_whole_path_components_only
     busy = [
       "xcodebuild test -derivedDataPath /scratch/one-850/wda-build -destination id=X",

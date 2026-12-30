@@ -3,11 +3,12 @@
 
 #
 # Frees disk space that Xcode, FlowDeck and agent scratch folders pile up and
-# never give back: DerivedData and SwiftPM .build folders nobody has built into
-# lately, old FlowDeck logs, Gradle and Homebrew caches, outdated device support
-# files, and simulators that were made for one task and never booted again.
-# When less than min_free_gb is free after that, it removes the least recently
-# built DerivedData, sparing anything built in the last evict_after_hours.
+# never give back: DerivedData, SwiftPM .build folders and Gradle intermediates
+# nobody has built into lately, old FlowDeck logs, Gradle and Homebrew caches,
+# outdated device support files, and simulators that were made for one task and
+# never booted again. When less than min_free_gb is free after that, it removes
+# the least recently built of those build folders, sparing anything built in the
+# last evict_after_hours.
 #
 #   ./dev-cleanup.rb             # dry run: list what would go and how big it is
 #   ./dev-cleanup.rb --delete    # actually delete it
@@ -20,6 +21,9 @@
 # build keeps its DerivedData. Simulators go when they're shut down, haven't
 # been used in 14 days and have a custom name; ones named after their device
 # type ("iPhone 17 Pro") stay, as do any the config's keep list matches.
+#
+# Release builds stay. A folder with an .xcarchive in it is never removed, and
+# in a Gradle project only build/intermediates goes, never build/outputs.
 #
 # The defaults cover Xcode's and FlowDeck's DerivedData, FlowDeck's logs, and
 # the Gradle and Homebrew caches. Add your own folders, or change the defaults,
@@ -56,6 +60,8 @@ require "yaml"
 module DevCleanup
   DAY = 86_400
   MAX_DEPTH = 4
+  SEARCH_DEPTH = 4
+  UNSEARCHED = %w[.git .jj node_modules].freeze
   HOUR = 3_600
   GB = 1024**3
   DEFAULT_SIMULATOR_DAYS = 14
@@ -80,6 +86,10 @@ module DevCleanup
   Target = Data.define(:path, :days, :derived_data_days)
   Candidate = Data.define(:path, :days)
   Build = Data.define(:path, :touched_at)
+  # activity_paths are what a build writes to, so they show when it last ran.
+  BuildFolder = Data.define(:path, :activity_paths) do
+    def initialize(path:, activity_paths: [path]) = super
+  end
   Simulator = Data.define(:udid, :name, :bytes, :last_used_at)
 
   Config = Data.define(
@@ -158,13 +168,37 @@ module DevCleanup
 
   def build_folder?(path) = derived_data?(path) || swiftpm_build?(path)
 
+  # Modules share a project's activity. One that's up to date isn't written to
+  # during a build, but the build still reads its intermediates.
+  def gradle_build_folders(project)
+    settings = %w[settings.gradle settings.gradle.kts]
+    return [] unless settings.any? { File.file?(File.join(project, it)) }
+
+    intermediates = Dir.glob("{,*/,*/*/}build/intermediates/", base: project).sort.map do
+      File.join(project, it.chomp("/"))
+    end
+    activity_paths = [File.join(project, ".gradle"), *intermediates.map { File.dirname(it) }]
+    intermediates.map { BuildFolder.new(path: it, activity_paths:) }
+  end
+
+  def holds_archive?(path, depth: 0)
+    return true if path.end_with?(".xcarchive")
+    return false unless File.lstat(path).directory? && depth < MAX_DEPTH
+
+    Dir.each_child(path).any? { holds_archive?(File.join(path, it), depth: depth + 1) }
+  rescue Errno::ENOENT
+    false
+  rescue SystemCallError
+    true
+  end
+
   def stale_children(target, now:)
     return [] unless target.days && File.directory?(target.path)
 
     cutoff = now - (target.days * DAY)
     Dir.children(target.path).sort.filter_map do |name|
       path = File.join(target.path, name)
-      next if File.symlink?(path) || touched_since?(path, cutoff)
+      next if File.symlink?(path) || touched_since?(path, cutoff) || holds_archive?(path)
 
       Candidate.new(path:, days: target.days)
     end
@@ -174,19 +208,23 @@ module DevCleanup
     return [] unless target.derived_data_days && File.directory?(target.path)
 
     cutoff = now - (target.derived_data_days * DAY)
-    derived_data_within(target.path, depth: 1).filter_map do |path|
-      Candidate.new(path:, days: target.derived_data_days) unless touched_since?(path, cutoff)
+    build_folders_within(target.path).filter_map do |folder|
+      next if folder.activity_paths.any? { touched_since?(it, cutoff) }
+      next if holds_archive?(folder.path)
+
+      Candidate.new(path: folder.path, days: target.derived_data_days)
     end
   end
 
-  def derived_data_within(dir, depth:)
-    return [] if depth > 3
+  def build_folders_within(dir, depth: 1)
+    return [] if depth > SEARCH_DEPTH
 
-    Dir.children(dir).sort.flat_map do |name|
+    (Dir.children(dir) - UNSEARCHED).sort.flat_map do |name|
       path = File.join(dir, name)
       next [] if File.symlink?(path) || !File.directory?(path)
+      next [BuildFolder.new(path:)] if build_folder?(path)
 
-      build_folder?(path) ? [path] : derived_data_within(path, depth: depth + 1)
+      gradle_build_folders(path) + build_folders_within(path, depth: depth + 1)
     end
   rescue SystemCallError
     []
@@ -216,10 +254,12 @@ module DevCleanup
 
   def evictable_builds(targets, now:, evict_after_hours:)
     cutoff = now - (evict_after_hours * HOUR)
-    paths = targets.flat_map { derived_data_within(it.path, depth: 1) }.uniq
-    builds = paths.filter_map do |path|
-      touched_at = last_touched_at(path, now:)
-      Build.new(path:, touched_at:) if touched_at && touched_at <= cutoff
+    folders = targets.flat_map { build_folders_within(it.path) }.uniq(&:path)
+    builds = folders.filter_map do |folder|
+      touched_at = folder.activity_paths.filter_map { last_touched_at(it, now:) }.max
+      next unless touched_at && touched_at <= cutoff && !holds_archive?(folder.path)
+
+      Build.new(path: folder.path, touched_at:)
     end
     builds.sort_by(&:touched_at)
   end
@@ -349,7 +389,7 @@ module DevCleanup
       return 0 unless shortfall.positive?
 
       out.puts "  #{DevCleanup.format_bytes(shortfall)} short of #{config.min_free_gb} GB free, " \
-        "removing the least recently built DerivedData"
+        "removing the least recently built folders"
       builds = DevCleanup.evictable_builds(
         config.targets, now:, evict_after_hours: config.evict_after_hours,
       )
